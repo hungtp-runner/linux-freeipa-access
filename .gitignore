@@ -1,0 +1,12 @@
+local/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+*.key
+*.keytab
+*.ccache
+*.pem
+*.crt
+*.log
+.vault-pass*

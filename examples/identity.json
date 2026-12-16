@@ -1,0 +1,19 @@
+{
+  "project": "lab-web",
+  "fqdn": "lab-web-01.lab.example.com",
+  "address": "192.0.2.10",
+  "vmid": 9101,
+  "node": "pve-lab",
+  "bootstrap_user": "automation",
+  "directory": {
+    "domain": "lab.example.com",
+    "realm": "LAB.EXAMPLE.COM",
+    "server": "ipa.lab.example.com",
+    "ca_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "access": {
+    "allow_users": ["alice"],
+    "deny_users": ["mallory"],
+    "ad_group": null
+  }
+}

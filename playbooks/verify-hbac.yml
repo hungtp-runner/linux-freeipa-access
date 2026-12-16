@@ -1,0 +1,90 @@
+---
+- name: Read global HBAC decisions using a pre-authenticated lab admin session
+  hosts: identity_admins
+  gather_facts: false
+  become: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    identity_spec_file: "{{ repo_root }}/examples/identity.json"
+    identity_spec: "{{ lookup('file', identity_spec_file) | from_json }}"
+    identity_allow_hbac_read: false
+    identity_confirmation: ''
+    identity_admin_ccache: ''
+    identity_python: python3
+  tasks:
+    - name: Guard authenticated server reads before connecting
+      ansible.builtin.assert:
+        that:
+          - identity_allow_hbac_read | bool
+          - not ansible_check_mode
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == identity_spec.directory.server
+          - identity_confirmation == 'HBAC-' ~ identity_spec.fqdn
+          - identity_admin_ccache is match('^/[A-Za-z0-9_./-]+$')
+          - "'..' not in identity_admin_ccache.split('/')"
+        fail_msg: HBAC reads require explicit opt-in, one trusted admin host, private existing ccache and HBAC-FQDN confirmation.
+    - name: Build validated probe matrix on controller
+      ansible.builtin.command:
+        argv: ["{{ identity_python }}", '-m', identity_access, plan, '--spec', "{{ identity_spec_file }}"]
+        chdir: "{{ repo_root }}"
+      delegate_to: localhost
+      changed_when: false
+      register: identity_plan_result
+    - name: Require a current ticket in the explicitly selected cache
+      ansible.builtin.command:
+        argv: [klist, '-s']
+      environment:
+        KRB5CCNAME: "FILE:{{ identity_admin_ccache }}"
+      changed_when: false
+      no_log: true
+    - name: Simulate positive and negative HBAC against all enabled server rules
+      ansible.builtin.command:
+        argv: "{{ item.argv }}"
+      environment:
+        KRB5CCNAME: "FILE:{{ identity_admin_ccache }}"
+        LC_ALL: C
+      loop: "{{ (identity_plan_result.stdout | from_json).hbac_probes }}"
+      register: identity_hbac_results
+      changed_when: false
+      failed_when: false
+      # Results, including failures, must be classified by the strict controller checker.
+      no_log: true
+    - name: Reset this run's controller evidence list
+      ansible.builtin.set_fact:
+        identity_hbac_records: []
+    - name: Collect evidence without trusting expected values from returned records
+      ansible.builtin.set_fact:
+        identity_hbac_records: >-
+          {{ identity_hbac_records + [dict(user=item.item.user, service=item.item.service,
+             stdout=item.stdout | default(''), stderr=item.stderr | default(''), rc=item.rc | default(255))] }}
+      loop: "{{ identity_hbac_results.results }}"
+      no_log: true
+    - name: Allocate private local evidence file
+      ansible.builtin.tempfile:
+        state: file
+        prefix: identity-hbac-
+      delegate_to: localhost
+      register: identity_evidence_file
+    - name: Check authoritative decisions and clean transient records
+      block:
+        - name: Write this run's records on controller without logging contents
+          ansible.builtin.copy:
+            content: "{{ identity_hbac_records | to_json }}"
+            dest: "{{ identity_evidence_file.path }}"
+            mode: '0600'
+          delegate_to: localhost
+          no_log: true
+        - name: Require complete matching positive and negative decisions
+          ansible.builtin.command:
+            argv: ["{{ identity_python }}", '-m', identity_access, check-hbac, '--spec', "{{ identity_spec_file }}", '--evidence', "{{ identity_evidence_file.path }}"]
+            chdir: "{{ repo_root }}"
+          delegate_to: localhost
+          changed_when: false
+      always:
+        - name: Remove only this run's local evidence file (not the operator ticket cache)
+          ansible.builtin.file:
+            path: "{{ identity_evidence_file.path }}"
+            state: absent
+          delegate_to: localhost

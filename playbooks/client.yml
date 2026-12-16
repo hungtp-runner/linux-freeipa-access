@@ -1,0 +1,163 @@
+---
+- name: Explicit enrollment or verification of one disposable Ubuntu lab client
+  hosts: identity_clients
+  gather_facts: false
+  become: true
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    identity_spec_file: "{{ repo_root }}/examples/identity.json"
+    identity_spec: "{{ lookup('file', identity_spec_file) | from_json }}"
+    identity_mode: disabled
+    identity_allow_client_access: false
+    identity_confirmation: ''
+    identity_expected_machine_id: ''
+    identity_ca_file: /run/identity-lab/ipa-ca.crt
+    identity_python: python3
+  tasks:
+    - name: Guard client selection and acknowledgement before SSH
+      ansible.builtin.assert:
+        that:
+          - identity_mode in ['enroll', 'verify']
+          - identity_allow_client_access | bool
+          - not ansible_check_mode
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == identity_spec.fqdn
+          - ansible_user | default('') == identity_spec.bootstrap_user
+          - identity_confirmation == (identity_mode | upper) ~ '-' ~ identity_spec.fqdn
+          - identity_expected_machine_id is match('^[0-9a-f]{32}$')
+          - identity_expected_machine_id != '00000000000000000000000000000000'
+        fail_msg: Select one lab client, explicit mode/opt-in, exact MODE-FQDN confirmation and expected machine ID; check mode is refused.
+
+    - name: Validate manifest on controller before connecting
+      ansible.builtin.command:
+        argv: ["{{ identity_python }}", '-m', identity_access, plan, '--spec', "{{ identity_spec_file }}"]
+        chdir: "{{ repo_root }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Read guest facts only after controller guard
+      ansible.builtin.setup:
+
+    - name: Check exact client identity and supported guest profile
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.machine_id == identity_expected_machine_id
+          - ansible_facts.fqdn == identity_spec.fqdn
+          - identity_spec.address in ansible_facts.all_ipv4_addresses
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '26.04'
+
+    - name: Enroll only an unconfigured client
+      when: identity_mode == 'enroll'
+      block:
+        - name: Refuse existing identity or authentication configuration
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            follow: false
+          loop: [/etc/ipa/default.conf, /etc/krb5.keytab, /etc/sssd/sssd.conf]
+          register: existing_identity
+        - name: Require a clean client rather than force-rejoining or adopting state
+          ansible.builtin.assert:
+            that: not item.stat.exists
+          loop: "{{ existing_identity.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+        - name: Require a host-bound enrollment OTP
+          ansible.builtin.assert:
+            that:
+              - identity_enrollment_otp is defined
+              - identity_enrollment_otp is string
+              - identity_enrollment_otp | length >= 16
+          no_log: true
+        - name: Verify pre-staged CA bytes before installer access
+          ansible.builtin.stat:
+            path: "{{ identity_ca_file }}"
+            follow: false
+            checksum_algorithm: sha256
+          register: identity_ca
+        - name: Require trusted CA file and non-placeholder pin
+          ansible.builtin.assert:
+            that:
+              - identity_ca.stat.isreg | default(false)
+              - not (identity_ca.stat.islnk | default(false))
+              - identity_spec.directory.ca_sha256 != '0000000000000000000000000000000000000000000000000000000000000000'
+              - identity_ca.stat.checksum | default('') == identity_spec.directory.ca_sha256
+        - name: Require synchronized time without rewriting host time/DNS policy
+          ansible.builtin.command:
+            argv: [timedatectl, show, '--property=NTPSynchronized', '--value']
+          changed_when: false
+          register: identity_time
+          failed_when: identity_time.rc != 0 or identity_time.stdout | trim != 'yes'
+        - name: Install bounded Ubuntu client dependencies
+          ansible.builtin.apt:
+            name: [freeipa-client, sssd-tools, libpam-mkhomedir]
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+            lock_timeout: 300
+        # Official host-bound OTP interface. no_log does NOT hide OS process argv.
+        - name: Enroll with one-time host credentials and trusted CA (no force flags)
+          ansible.builtin.command:
+            argv:
+              - ipa-client-install
+              - '--unattended'
+              - '--mkhomedir'
+              - '--no-ntp'
+              - '--no-ssh'
+              - '--no-sshd'
+              - "--domain={{ identity_spec.directory.domain }}"
+              - "--realm={{ identity_spec.directory.realm }}"
+              - "--server={{ identity_spec.directory.server }}"
+              - "--ca-cert-file={{ identity_ca_file }}"
+              - "--password={{ identity_enrollment_otp }}"
+          no_log: true
+          changed_when: true
+
+    - name: Verify installed domain and realm before testing host credentials
+      ansible.builtin.command:
+        argv:
+          - python3
+          - '-c'
+          - >-
+            import configparser, sys;
+            c=configparser.ConfigParser(); c.read('/etc/ipa/default.conf');
+            ok=c.get('global','domain',fallback='')==sys.argv[1] and c.get('global','realm',fallback='')==sys.argv[2];
+            sys.exit(0 if ok else 1)
+          - "{{ identity_spec.directory.domain }}"
+          - "{{ identity_spec.directory.realm }}"
+      changed_when: false
+    - name: Validate SSSD configuration
+      ansible.builtin.command:
+        argv: [sssctl, config-check]
+      changed_when: false
+    - name: Require SSSD running
+      ansible.builtin.command:
+        argv: [systemctl, is-active, sssd]
+      changed_when: false
+    - name: Allocate isolated transient host ticket cache
+      ansible.builtin.tempfile:
+        path: /run
+        prefix: identity-lab-ccache-
+        state: file
+      register: identity_cache
+    - name: Verify host principal against the KDC
+      environment:
+        KRB5CCNAME: "FILE:{{ identity_cache.path }}"
+      block:
+        - name: Obtain a host ticket without an admin credential
+          ansible.builtin.command:
+            argv: [kinit, '-k', '-t', /etc/krb5.keytab, "host/{{ identity_spec.fqdn }}@{{ identity_spec.directory.realm }}"]
+          changed_when: false
+          no_log: true
+        - name: Check host ticket validity
+          ansible.builtin.command:
+            argv: [klist, '-s']
+          changed_when: false
+      always:
+        - name: Remove only this run's transient ticket cache
+          ansible.builtin.file:
+            path: "{{ identity_cache.path }}"
+            state: absent

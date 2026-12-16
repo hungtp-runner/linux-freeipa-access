@@ -1,0 +1,2 @@
+# Python 3.12+ controller; supports Ubuntu 26.04 target Python 3.14.
+ansible-core==2.21.7

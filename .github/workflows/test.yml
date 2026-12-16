@@ -1,0 +1,21 @@
+name: Offline identity checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-ansible.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python -m identity_access plan --spec examples/identity.json
+      - run: python -m identity_access check-handoff --spec examples/identity.json --vm-spec examples/lifecycle-create.json
+      - run: ansible-playbook playbooks/plan.yml --syntax-check
+      - run: ansible-playbook playbooks/plan.yml
+      - run: ansible-playbook playbooks/plan.yml --check
+      - run: ansible-playbook -i tests/guard-inventory.ini playbooks/client.yml --syntax-check
+      - run: ansible-playbook -i tests/guard-inventory.ini playbooks/verify-hbac.yml --syntax-check

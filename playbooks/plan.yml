@@ -1,0 +1,20 @@
+---
+- name: Review identity policy and lifecycle handoff offline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    identity_spec_file: "{{ repo_root }}/examples/identity.json"
+    identity_python: python3
+  tasks:
+    - name: Generate policy plan without directory access
+      ansible.builtin.command:
+        argv: ["{{ identity_python }}", '-m', identity_access, plan, '--spec', "{{ identity_spec_file }}"]
+        chdir: "{{ repo_root }}"
+      changed_when: false
+      check_mode: false
+      register: policy_plan
+    - name: Display desired policy and explicit execution boundary
+      ansible.builtin.debug:
+        msg: "{{ policy_plan.stdout | from_json }}"

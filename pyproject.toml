@@ -1,0 +1,6 @@
+[project]
+name = "linux-freeipa-access"
+version = "0.1.0"
+description = "Offline identity policy planning and guarded FreeIPA lab client enrollment"
+requires-python = ">=3.10"
+dependencies = []
